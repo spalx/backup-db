@@ -61,7 +61,6 @@ objects() {
 empty_bucket() {
   sidecar -- 'aws s3 rm "s3://$BKP_S3_BUCKET/$BKP_S3_PREFIX/" --recursive --endpoint-url "$BKP_S3_ENDPOINT" >/dev/null 2>&1; true'
 }
-# Prints the first bytes of an uploaded backup.
 object_head() {
   sidecar -- "aws s3 cp \"s3://\$BKP_S3_BUCKET/\$BKP_S3_PREFIX/\$BKP_DB_NAME/$1\" - --endpoint-url \"\$BKP_S3_ENDPOINT\" | head -c $2"
 }
@@ -82,7 +81,7 @@ cleanup
   exit 1
 }
 
-KEY=$(docker run --rm alpine:3.23 sh -c 'apk add --no-cache -q age >/dev/null && age-keygen 2>/dev/null')
+KEY=$(sidecar -- 'age-keygen 2>/dev/null')
 RECIPIENT=$(awk '/^# public key:/ {print $4}' <<<"$KEY")
 [ -n "$RECIPIENT" ] || {
   echo "could not generate an age key"

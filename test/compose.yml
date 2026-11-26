@@ -1,4 +1,3 @@
-# Throwaway stack for test/e2e.sh: a database, a fake S3 and the image under test.
 name: db-backup-e2e
 
 services:
