@@ -1,0 +1,42 @@
+# Throwaway stack for test/e2e.sh: a database, a fake S3 and the image under test.
+name: db-backup-e2e
+
+services:
+  db:
+    image: postgres:18.6
+    environment:
+      - POSTGRES_USER=user
+      - POSTGRES_PASSWORD=pass
+      - POSTGRES_DB=app
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "user", "-d", "app"]
+      interval: 1s
+      retries: 30
+
+  s3:
+    image: adobe/s3mock:5.2.3
+    environment:
+      - COM_ADOBE_TESTING_S3MOCK_STORE_INITIAL_BUCKETS=backups
+
+  backup:
+    image: ${BKP_E2E_IMAGE:-db-backup:e2e}
+    depends_on:
+      db:
+        condition: service_healthy
+      s3:
+        condition: service_started
+    environment:
+      - BKP_DB_TYPE=postgres
+      - BKP_DB_HOST=db
+      - BKP_DB_PORT=5432
+      - BKP_DB_USER=user
+      - BKP_DB_PASSWORD=pass
+      - BKP_DB_NAME=app
+      - BKP_S3_BUCKET=backups
+      - BKP_S3_PREFIX=e2e
+      - BKP_S3_ENDPOINT=http://s3:9090
+      - BKP_CRON_ENABLED=0
+      - AWS_DEFAULT_REGION=us-east-1
+      - AWS_EC2_METADATA_DISABLED=true
+      - AWS_ACCESS_KEY_ID=test
+      - AWS_SECRET_ACCESS_KEY=test

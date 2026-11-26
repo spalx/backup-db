@@ -1,0 +1,194 @@
+#!/usr/bin/env bash
+# Backs up a real Postgres to a fake S3 with the image, restores from it, and checks encryption.
+#
+#   test/e2e.sh                                              builds and tests this checkout
+#   BKP_E2E_IMAGE=ghcr.io/spalx/db-backup:1.3 test/e2e.sh    tests a published image
+set -uo pipefail
+
+cd "$(dirname "$0")"
+
+COMPOSE=(docker compose -f compose.yml)
+FAILED=0
+
+pass() { echo "PASS  $1"; }
+fail() {
+  echo "FAIL  $1${2:+ -- $2}"
+  FAILED=1
+}
+check() {
+  local name="$1"
+  shift
+  if "$@"; then pass "$name"; else fail "$name"; fi
+}
+
+cleanup() { "${COMPOSE[@]}" down -v --remove-orphans >/dev/null 2>&1; }
+trap cleanup EXIT
+
+# sidecar [KEY=VALUE ...] -- <bash script>: runs the script in a one-off backup container, passing stdin through.
+sidecar() {
+  local envs=()
+  while [ "$1" != "--" ]; do
+    envs+=(-e "$1")
+    shift
+  done
+  shift
+  "${COMPOSE[@]}" run --rm -T --no-deps --quiet-pull "${envs[@]}" --entrypoint bash backup -c "$1" 2> >(grep -v -E '^ ?Container ' >&2)
+}
+
+# starts [KEY=VALUE ...]: starts the container with its own entrypoint and the schedule on.
+# Prints "running" if it is still up after a few seconds, otherwise "exited:<code>".
+starts() {
+  local envs=(-e BKP_CRON_ENABLED=1) name="db-backup-e2e-start-$RANDOM"
+  for e in "$@"; do envs+=(-e "$e"); done
+  "${COMPOSE[@]}" run -d --no-deps --name "$name" "${envs[@]}" backup >/dev/null 2>&1
+  sleep 4
+  if [ "$(docker inspect -f '{{.State.Running}}' "$name")" = "true" ]; then
+    echo running
+  else
+    echo "exited:$(docker inspect -f '{{.State.ExitCode}}' "$name")"
+  fi
+  docker logs "$name" >"$LAST_START_LOG" 2>&1
+  docker rm -f "$name" >/dev/null
+}
+
+psql_app() { "${COMPOSE[@]}" exec -T db psql -U user -d app -tAc "$1"; }
+rows() { psql_app "select count(*) from t" | tr -d '[:space:]'; }
+
+objects() {
+  sidecar -- 'aws s3 ls "s3://$BKP_S3_BUCKET/$BKP_S3_PREFIX/$BKP_DB_NAME/" --endpoint-url "$BKP_S3_ENDPOINT" 2>/dev/null' |
+    awk '{print $4}'
+}
+empty_bucket() {
+  sidecar -- 'aws s3 rm "s3://$BKP_S3_BUCKET/$BKP_S3_PREFIX/" --recursive --endpoint-url "$BKP_S3_ENDPOINT" >/dev/null 2>&1; true'
+}
+# Prints the first bytes of an uploaded backup.
+object_head() {
+  sidecar -- "aws s3 cp \"s3://\$BKP_S3_BUCKET/\$BKP_S3_PREFIX/\$BKP_DB_NAME/$1\" - --endpoint-url \"\$BKP_S3_ENDPOINT\" | head -c $2"
+}
+
+LAST_START_LOG=$(mktemp)
+OUT=$(mktemp)
+
+if [ -z "${BKP_E2E_IMAGE:-}" ]; then
+  docker build -q -t db-backup:e2e .. >/dev/null || {
+    echo "image build failed"
+    exit 1
+  }
+fi
+
+cleanup
+"${COMPOSE[@]}" up -d --wait db s3 >/dev/null || {
+  echo "test stack failed to start"
+  exit 1
+}
+
+KEY=$(docker run --rm alpine:3.23 sh -c 'apk add --no-cache -q age >/dev/null && age-keygen 2>/dev/null')
+RECIPIENT=$(awk '/^# public key:/ {print $4}' <<<"$KEY")
+[ -n "$RECIPIENT" ] || {
+  echo "could not generate an age key"
+  exit 1
+}
+
+psql_app "create table t (id int primary key); insert into t select generate_series(1, 100)" >/dev/null
+
+# --- An encrypted backup -----------------------------------------------------------------
+
+empty_bucket
+sidecar "BKP_ENCRYPTION_RECIPIENT=$RECIPIENT" -- '/app/backup.sh' >"$OUT" 2>&1
+ENCRYPTED=$(objects)
+if [ "$(wc -l <<<"$ENCRYPTED" | tr -d ' ')" = 1 ] && [[ "$ENCRYPTED" == *.dump.age ]]; then
+  pass "an encrypted backup uploads one .dump.age object"
+else
+  fail "an encrypted backup uploads one .dump.age object" "got: $(tr '\n' ' ' <<<"$ENCRYPTED")"
+fi
+check "the uploaded object is age ciphertext, not a dump" \
+  test "$(object_head "$ENCRYPTED" 21)" = "age-encryption.org/v1"
+
+# --- Restoring it -------------------------------------------------------------------------
+
+psql_app "insert into t values (101)" >/dev/null
+sidecar -- "/app/postgres-restore.sh $ENCRYPTED </dev/null" >"$OUT" 2>&1
+RC=$?
+if [ "$RC" -ne 0 ] && grep -qi "key" "$OUT" && [ "$(rows)" = 101 ]; then
+  pass "a restore without the key fails, names the key and leaves the database alone"
+else
+  fail "a restore without the key fails, names the key and leaves the database alone" "rc=$RC rows=$(rows)"
+fi
+
+printf '%s\n' "$KEY" |
+  sidecar -- "/app/postgres-restore.sh $ENCRYPTED && [ ! -e /tmp/bkp ] && echo NO_FILES_LEFT" >"$OUT" 2>&1
+RC=$?
+if [ "$RC" -eq 0 ] && [ "$(rows)" = 100 ] && grep -q NO_FILES_LEFT "$OUT"; then
+  pass "a restore with the key on stdin restores the backup and leaves no files"
+else
+  fail "a restore with the key on stdin restores the backup and leaves no files" "rc=$RC rows=$(rows)"
+  tail -5 "$OUT"
+fi
+
+# --- Failing closed -----------------------------------------------------------------------
+
+check "the schedule refuses to start when encryption is required and the key is empty" \
+  test "$(starts BKP_ENCRYPTION_REQUIRED=1 BKP_ENCRYPTION_RECIPIENT=)" != running
+check "  ... and says which setting is missing" grep -q BKP_ENCRYPTION_RECIPIENT "$LAST_START_LOG"
+check "the schedule refuses to start with a malformed key" \
+  test "$(starts BKP_ENCRYPTION_RECIPIENT=age1notakey)" != running
+check "the schedule starts when encryption is required and the key is valid" \
+  test "$(starts BKP_ENCRYPTION_REQUIRED=1 "BKP_ENCRYPTION_RECIPIENT=$RECIPIENT")" = running
+
+empty_bucket
+sidecar BKP_ENCRYPTION_REQUIRED=1 -- '/app/backup.sh' >"$OUT" 2>&1
+RC=$?
+if [ "$RC" -ne 0 ] && [ -z "$(objects)" ]; then
+  pass "a backup run that must encrypt and has no key fails and uploads nothing"
+else
+  fail "a backup run that must encrypt and has no key fails and uploads nothing" "rc=$RC objects=$(objects)"
+fi
+
+sidecar BKP_ENCRYPTION_RECIPIENT=age1notakey -- '/app/backup.sh' >"$OUT" 2>&1
+RC=$?
+if [ "$RC" -ne 0 ] && [ -z "$(objects)" ]; then
+  pass "a backup run with a malformed key fails and uploads nothing"
+else
+  fail "a backup run with a malformed key fails and uploads nothing" "rc=$RC objects=$(objects)"
+fi
+
+sidecar "BKP_ENCRYPTION_RECIPIENT=$RECIPIENT" BKP_S3_ENDPOINT=http://s3:1 -- \
+  '/app/backup.sh; rc=$?; [ ! -e /tmp/backup ] && echo NO_FILES_LEFT; exit $rc' >"$OUT" 2>&1
+RC=$?
+if [ "$RC" -ne 0 ] && grep -q NO_FILES_LEFT "$OUT"; then
+  pass "a backup run whose upload fails leaves no dump in the container"
+else
+  fail "a backup run whose upload fails leaves no dump in the container" "rc=$RC"
+fi
+
+# --- Without encryption, as 1.2 -----------------------------------------------------------
+
+check "the schedule starts with neither encryption setting" test "$(starts)" = running
+
+empty_bucket
+sidecar -- '/app/backup.sh' >"$OUT" 2>&1
+PLAIN=$(objects)
+if [ "$(wc -l <<<"$PLAIN" | tr -d ' ')" = 1 ] && [[ "$PLAIN" == *.dump ]] &&
+  [ "$(object_head "$PLAIN" 5)" = PGDMP ]; then
+  pass "without encryption settings, a backup uploads a plain .dump as 1.2 did"
+else
+  fail "without encryption settings, a backup uploads a plain .dump as 1.2 did" "got: $(tr '\n' ' ' <<<"$PLAIN")"
+fi
+
+psql_app "insert into t values (101)" >/dev/null
+sidecar -- "/app/postgres-restore.sh $PLAIN </dev/null" >"$OUT" 2>&1
+RC=$?
+if [ "$RC" -eq 0 ] && [ "$(rows)" = 100 ]; then
+  pass "an unencrypted backup restores without a key"
+else
+  fail "an unencrypted backup restores without a key" "rc=$RC rows=$(rows)"
+  tail -5 "$OUT"
+fi
+
+rm -f "$LAST_START_LOG" "$OUT"
+
+if [ "$FAILED" -ne 0 ]; then
+  echo "e2e: FAILED"
+  exit 1
+fi
+echo "e2e: all passed"

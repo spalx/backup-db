@@ -6,11 +6,19 @@ if [ -z "${1:-}" ]; then
   exit 1
 fi
 
+source /app/encryption.sh
+
 BACKUP_FILE="$1"
 TABLE="${2:-}"  # optional table to restore
 
+# Read before anything else, so a missing key fails before the download and the restore
+if [[ "$BACKUP_FILE" == *.age ]]; then
+  IDENTITY=$(read_identity)
+fi
+
 TMP_DIR="/tmp/bkp"
 mkdir -p "$TMP_DIR"
+trap 'rm -rf "$TMP_DIR"' EXIT
 
 S3_PATH="s3://${BKP_S3_BUCKET}/${BKP_S3_PREFIX}/${BKP_DB_NAME}/${BACKUP_FILE}"
 
@@ -18,8 +26,17 @@ echo "Downloading backup from:"
 echo "$S3_PATH"
 
 # Download backup from S3
-aws s3 cp "$S3_PATH" "$TMP_DIR/backup.dump" \
-  --endpoint-url "$BKP_S3_ENDPOINT"
+if [[ "$BACKUP_FILE" == *.age ]]; then
+  aws s3 cp "$S3_PATH" "$TMP_DIR/backup.dump.age" \
+    --endpoint-url "$BKP_S3_ENDPOINT"
+
+  echo "Decrypting backup..."
+  printf '%s\n' "$IDENTITY" | age -d -i - -o "$TMP_DIR/backup.dump" "$TMP_DIR/backup.dump.age"
+  rm -f "$TMP_DIR/backup.dump.age"
+else
+  aws s3 cp "$S3_PATH" "$TMP_DIR/backup.dump" \
+    --endpoint-url "$BKP_S3_ENDPOINT"
+fi
 
 # Build restore arguments
 RESTORE_ARGS=(

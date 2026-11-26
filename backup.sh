@@ -4,7 +4,10 @@ set -euo pipefail
 TIMESTAMP=$(date +"%Y-%m-%d_%H-%M-%S")
 BACKUP_DIR="/tmp/backup"
 
-mkdir -p $BACKUP_DIR
+source /app/encryption.sh
+
+mkdir -p "$BACKUP_DIR"
+trap 'rm -rf "$BACKUP_DIR"' EXIT
 
 log() {
   echo "[$(date)] $1"
@@ -25,6 +28,8 @@ retry() {
     exit 1
   fi
 }
+
+check_encryption || exit 1
 
 log "Starting $BKP_DB_TYPE backup"
 
@@ -74,6 +79,18 @@ else
   exit 1
 fi
 
+if [ -n "${BKP_ENCRYPTION_RECIPIENT:-}" ]; then
+
+  log "Encrypting backup"
+
+  age -r "$BKP_ENCRYPTION_RECIPIENT" -o "$FILE.age" "$FILE"
+  rm -f "$FILE"
+
+  FILE="$FILE.age"
+  EXTENSION="$EXTENSION.age"
+
+fi
+
 S3_PATH="s3://${BKP_S3_BUCKET}/${BKP_S3_PREFIX}/${BKP_DB_NAME}/${TIMESTAMP}.${EXTENSION}"
 
 log "Uploading backup"
@@ -84,7 +101,7 @@ retry aws s3 cp "$FILE" "$S3_PATH" \
 
 log "Upload complete"
 
-rm -rf $BACKUP_DIR
+rm -rf "$BACKUP_DIR"
 
 # -----------------------
 # RETENTION CLEANUP

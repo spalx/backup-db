@@ -9,7 +9,8 @@ RUN apk add --no-cache \
     mongodb-tools \
     aws-cli \
     gzip \
-    coreutils
+    coreutils \
+    age
 
 # Pinned with its checksums, so two builds of one commit run the same cron. A newer one is a version of its own.
 ARG SUPERCRONIC_VERSION=v0.2.48
@@ -30,6 +31,7 @@ RUN case "$TARGETARCH" in \
 WORKDIR /app
 
 COPY backup.sh .
+COPY encryption.sh .
 COPY entrypoint.sh .
 COPY list-backups.sh .
 COPY mongo-restore.sh .
