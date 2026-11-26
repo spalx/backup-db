@@ -6,6 +6,7 @@ RUN apk add --no-cache \
     curl \
     ca-certificates \
     postgresql-client \
+    mariadb-client \
     mongodb-tools \
     aws-cli \
     gzip \
@@ -34,6 +35,7 @@ COPY backup.sh .
 COPY encryption.sh .
 COPY entrypoint.sh .
 COPY list-backups.sh .
+COPY mariadb-restore.sh .
 COPY mongo-restore.sh .
 COPY postgres-restore.sh .
 

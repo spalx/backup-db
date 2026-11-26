@@ -74,6 +74,31 @@ elif [ "$BKP_DB_TYPE" = "mongo" ]; then
 
   fi
 
+elif [ "$BKP_DB_TYPE" = "mariadb" ]; then
+
+  FILE="$BACKUP_DIR/${BKP_DB_NAME}_${TIMESTAMP}.sql"
+  EXTENSION="sql.gz"
+
+  export MYSQL_PWD="$BKP_DB_PASSWORD"
+
+  # One consistent snapshot without locking the tables; --no-tablespaces needs no PROCESS privilege
+  retry mariadb-dump \
+    --host="$BKP_DB_HOST" \
+    --port="$BKP_DB_PORT" \
+    --user="$BKP_DB_USER" \
+    --single-transaction \
+    --quick \
+    --routines \
+    --triggers \
+    --no-tablespaces \
+    --default-character-set=utf8mb4 \
+    --max-allowed-packet=64M \
+    --result-file="$FILE" \
+    "$BKP_DB_NAME"
+
+  gzip -9 "$FILE"
+  FILE="$FILE.gz"
+
 else
   log "Unsupported BKP_DB_TYPE"
   exit 1

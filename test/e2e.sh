@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Backs up a real Postgres to a fake S3 with the image, restores from it, and checks encryption.
+# Backs up a real Postgres and a real MariaDB to a fake S3 with the image, restores from it, and checks encryption.
 #
 #   test/e2e.sh                                              builds and tests this checkout
 #   BKP_E2E_IMAGE=ghcr.io/spalx/db-backup:1.3 test/e2e.sh    tests a published image
@@ -54,6 +54,10 @@ starts() {
 psql_app() { "${COMPOSE[@]}" exec -T db psql -U user -d app -tAc "$1"; }
 rows() { psql_app "select count(*) from t" | tr -d '[:space:]'; }
 
+MARIADB=(BKP_DB_TYPE=mariadb BKP_DB_HOST=mariadb BKP_DB_PORT=3306 BKP_DB_USER=user BKP_DB_PASSWORD=pass BKP_DB_NAME=app)
+mariadb_app() { "${COMPOSE[@]}" exec -T mariadb mariadb -uuser -ppass -N app -e "$1"; }
+mariadb_rows() { mariadb_app "select count(*) from t" | tr -d '[:space:]'; }
+
 objects() {
   sidecar -- 'aws s3 ls "s3://$BKP_S3_BUCKET/$BKP_S3_PREFIX/$BKP_DB_NAME/" --endpoint-url "$BKP_S3_ENDPOINT" 2>/dev/null' |
     awk '{print $4}'
@@ -76,7 +80,7 @@ if [ -z "${BKP_E2E_IMAGE:-}" ]; then
 fi
 
 cleanup
-"${COMPOSE[@]}" up -d --wait db s3 >/dev/null || {
+"${COMPOSE[@]}" up -d --wait db mariadb s3 >/dev/null || {
   echo "test stack failed to start"
   exit 1
 }
@@ -89,6 +93,7 @@ RECIPIENT=$(awk '/^# public key:/ {print $4}' <<<"$KEY")
 }
 
 psql_app "create table t (id int primary key); insert into t select generate_series(1, 100)" >/dev/null
+mariadb_app "create table t (id int primary key); insert into t select seq from seq_1_to_100" >/dev/null
 
 # --- An encrypted backup -----------------------------------------------------------------
 
@@ -181,6 +186,69 @@ if [ "$RC" -eq 0 ] && [ "$(rows)" = 100 ]; then
   pass "an unencrypted backup restores without a key"
 else
   fail "an unencrypted backup restores without a key" "rc=$RC rows=$(rows)"
+  tail -5 "$OUT"
+fi
+
+# --- MariaDB --------------------------------------------------------------------------------
+
+empty_bucket
+sidecar "${MARIADB[@]}" "BKP_ENCRYPTION_RECIPIENT=$RECIPIENT" -- '/app/backup.sh' >"$OUT" 2>&1
+ENCRYPTED=$(objects)
+if [ "$(wc -l <<<"$ENCRYPTED" | tr -d ' ')" = 1 ] && [[ "$ENCRYPTED" == *.sql.gz.age ]]; then
+  pass "an encrypted MariaDB backup uploads one .sql.gz.age object"
+else
+  fail "an encrypted MariaDB backup uploads one .sql.gz.age object" "got: $(tr '\n' ' ' <<<"$ENCRYPTED")"
+  tail -5 "$OUT"
+fi
+check "  ... which is age ciphertext, not a dump" \
+  test "$(object_head "$ENCRYPTED" 21)" = "age-encryption.org/v1"
+
+mariadb_app "insert into t values (101)" >/dev/null
+sidecar "${MARIADB[@]}" -- "/app/mariadb-restore.sh $ENCRYPTED </dev/null" >"$OUT" 2>&1
+RC=$?
+if [ "$RC" -ne 0 ] && grep -qi "key" "$OUT" && [ "$(mariadb_rows)" = 101 ]; then
+  pass "a MariaDB restore without the key fails, names the key and leaves the database alone"
+else
+  fail "a MariaDB restore without the key fails, names the key and leaves the database alone" "rc=$RC rows=$(mariadb_rows)"
+fi
+
+printf '%s\n' "$KEY" |
+  sidecar "${MARIADB[@]}" -- "/app/mariadb-restore.sh $ENCRYPTED && [ ! -e /tmp/bkp ] && echo NO_FILES_LEFT" >"$OUT" 2>&1
+RC=$?
+if [ "$RC" -eq 0 ] && [ "$(mariadb_rows)" = 100 ] && grep -q NO_FILES_LEFT "$OUT"; then
+  pass "a MariaDB restore with the key on stdin restores the backup and leaves no files"
+else
+  fail "a MariaDB restore with the key on stdin restores the backup and leaves no files" "rc=$RC rows=$(mariadb_rows)"
+  tail -5 "$OUT"
+fi
+
+sidecar "${MARIADB[@]}" "BKP_ENCRYPTION_RECIPIENT=$RECIPIENT" BKP_S3_ENDPOINT=http://s3:1 -- \
+  '/app/backup.sh; rc=$?; [ ! -e /tmp/backup ] && echo NO_FILES_LEFT; exit $rc' >"$OUT" 2>&1
+RC=$?
+if [ "$RC" -ne 0 ] && grep -q "Uploading backup" "$OUT" && grep -q NO_FILES_LEFT "$OUT"; then
+  pass "a MariaDB backup run whose upload fails leaves no dump in the container"
+else
+  fail "a MariaDB backup run whose upload fails leaves no dump in the container" "rc=$RC"
+fi
+
+empty_bucket
+sidecar "${MARIADB[@]}" -- '/app/backup.sh' >"$OUT" 2>&1
+PLAIN=$(objects)
+if [ "$(wc -l <<<"$PLAIN" | tr -d ' ')" = 1 ] && [[ "$PLAIN" == *.sql.gz ]] &&
+  [ "$(object_head "$PLAIN" 2 | od -An -tx1 | tr -d ' \n')" = 1f8b ]; then
+  pass "without encryption settings, a MariaDB backup uploads a gzip .sql.gz"
+else
+  fail "without encryption settings, a MariaDB backup uploads a gzip .sql.gz" "got: $(tr '\n' ' ' <<<"$PLAIN")"
+  tail -5 "$OUT"
+fi
+
+mariadb_app "insert into t values (101)" >/dev/null
+sidecar "${MARIADB[@]}" -- "/app/mariadb-restore.sh $PLAIN </dev/null" >"$OUT" 2>&1
+RC=$?
+if [ "$RC" -eq 0 ] && [ "$(mariadb_rows)" = 100 ]; then
+  pass "an unencrypted MariaDB backup restores without a key"
+else
+  fail "an unencrypted MariaDB backup restores without a key" "rc=$RC rows=$(mariadb_rows)"
   tail -5 "$OUT"
 fi
 

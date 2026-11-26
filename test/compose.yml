@@ -12,6 +12,18 @@ services:
       interval: 1s
       retries: 30
 
+  mariadb:
+    image: mariadb:13.0.2
+    environment:
+      - MARIADB_USER=user
+      - MARIADB_PASSWORD=pass
+      - MARIADB_DATABASE=app
+      - MARIADB_ROOT_PASSWORD=root
+    healthcheck:
+      test: ["CMD", "healthcheck.sh", "--connect", "--innodb_initialized"]
+      interval: 1s
+      retries: 60
+
   s3:
     image: adobe/s3mock:5.2.3
     environment:
@@ -21,6 +33,8 @@ services:
     image: ${BKP_E2E_IMAGE:-db-backup:e2e}
     depends_on:
       db:
+        condition: service_healthy
+      mariadb:
         condition: service_healthy
       s3:
         condition: service_started
