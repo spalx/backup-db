@@ -34,6 +34,7 @@ WORKDIR /app
 COPY backup.sh .
 COPY encryption.sh .
 COPY entrypoint.sh .
+COPY fetch-backup.sh .
 COPY list-backups.sh .
 COPY mariadb-restore.sh .
 COPY mongo-restore.sh .
