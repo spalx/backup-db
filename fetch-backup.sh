@@ -1,14 +1,9 @@
 #!/usr/bin/env bash
-# Sourced by the restore scripts.
 
 source /app/encryption.sh
 
-# fetch_backup <backup-file> <local-name>: downloads the backup into /tmp/bkp, decrypting a .age one with
-# the private key read from stdin, and sets RESTORE_FILE to the local file. /tmp/bkp is removed when the
-# calling script exits.
-#
-# Call it as a plain statement, never in a command substitution, `if`, `&&` or `||`: a subshell would run
-# the clean-up as soon as the function returned, and a condition turns off `set -e` inside the function.
+# Sets RESTORE_FILE. Call it as a plain statement: in a subshell the clean-up runs on return, and in a
+# condition `set -e` stops applying.
 fetch_backup() {
   local backup_file="$1" local_name="$2" identity tmp_dir="/tmp/bkp"
 
