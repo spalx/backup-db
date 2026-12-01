@@ -110,6 +110,8 @@ mongo_eval app '
   db.a.insertMany(Array.from({ length: 200 }, (_, i) => ({ k: i })));
   db.a.createIndex({ k: 1 }, { unique: true });
   db.b.insertMany(Array.from({ length: 50 }, (_, i) => ({ n: i })));
+  db.createCollection("empty");
+  db.empty.createIndex({ e: 1 });
 ' >/dev/null
 mongo_eval other 'db.x.insertOne({ n: 1 })' >/dev/null
 
@@ -285,7 +287,7 @@ check "  ... which is age ciphertext, not an archive" \
   test "$(object_head "$ENCRYPTED" 21)" = "age-encryption.org/v1"
 
 # After the backup: app's collections are gone, and other gains a document the restore must not undo.
-mongo_eval app 'db.a.drop(); db.b.drop()' >/dev/null
+mongo_eval app 'db.a.drop(); db.b.drop(); db.empty.drop()' >/dev/null
 mongo_eval other 'db.x.insertOne({ n: 2 })' >/dev/null
 printf '%s\n' "$KEY" |
   sidecar "${MONGO[@]}" -- "/app/mongo-restore.sh $ENCRYPTED && [ ! -e /tmp/bkp ] && echo NO_FILES_LEFT" >"$OUT" 2>&1
@@ -323,6 +325,46 @@ if [[ "$PLAIN" == *.gz ]] && [ "$RC" -eq 0 ] && [ "$STATE" = 200/2/1/2 ]; then
   pass "an unencrypted MongoDB backup restores whole without a key"
 else
   fail "an unencrypted MongoDB backup restores whole without a key" "object=$PLAIN rc=$RC a/indexes/b/other=$STATE, want 200/2/1/2"
+  tail -5 "$OUT"
+fi
+
+# The backup holds app.a, app.b and app.empty. Something to lose if a restore that matches nothing wrote anyway:
+mongo_eval app 'db.a.insertOne({ k: 2000 })' >/dev/null
+BEFORE=$(mongo_state)
+sidecar "${MONGO[@]}" -- "/app/mongo-restore.sh $PLAIN ordrs </dev/null" >"$OUT" 2>&1
+RC=$?
+if [ "$RC" -ne 0 ] && grep -q "app.ordrs" "$OUT" && [ "$(mongo_state)" = "$BEFORE" ]; then
+  pass "a MongoDB restore of a collection the backup doesn't hold fails, names it and writes nothing"
+else
+  fail "a MongoDB restore of a collection the backup doesn't hold fails, names it and writes nothing" \
+    "rc=$RC state=$(mongo_state), was $BEFORE"
+  tail -5 "$OUT"
+fi
+
+mongo_eval app 'db.empty.drop()' >/dev/null
+sidecar "${MONGO[@]}" -- "/app/mongo-restore.sh $PLAIN empty </dev/null" >"$OUT" 2>&1
+RC=$?
+EMPTY=$(mongo_eval app 'print(db.getCollectionNames().includes("empty") ? db.empty.getIndexes().length : "missing")' | tr -d '[:space:]')
+if [ "$RC" -eq 0 ] && [ "$EMPTY" = 2 ]; then
+  pass "a MongoDB restore of an empty collection succeeds and recreates it with its index"
+else
+  fail "a MongoDB restore of an empty collection succeeds and recreates it with its index" "rc=$RC indexes=$EMPTY"
+  tail -5 "$OUT"
+fi
+
+# The same archive under a database name it doesn't hold, as a sidecar with the wrong BKP_DB_NAME would see it
+sidecar -- "aws s3 cp s3://\$BKP_S3_BUCKET/\$BKP_S3_PREFIX/app/$PLAIN s3://\$BKP_S3_BUCKET/\$BKP_S3_PREFIX/nope/$PLAIN \
+  --endpoint-url \$BKP_S3_ENDPOINT >/dev/null"
+BEFORE=$(mongo_state)
+sidecar BKP_DB_TYPE=mongo BKP_MONGO_URI=mongodb://mongo:27017 BKP_DB_NAME=nope -- \
+  "/app/mongo-restore.sh $PLAIN </dev/null" >"$OUT" 2>&1
+RC=$?
+NOPE=$(mongo_eval admin 'print(db.getMongo().getDBNames().includes("nope"))' | tr -d '[:space:]')
+if [ "$RC" -ne 0 ] && grep -q "nope" "$OUT" && [ "$NOPE" = false ] && [ "$(mongo_state)" = "$BEFORE" ]; then
+  pass "a MongoDB restore whose BKP_DB_NAME the backup doesn't hold fails and writes nothing"
+else
+  fail "a MongoDB restore whose BKP_DB_NAME the backup doesn't hold fails and writes nothing" \
+    "rc=$RC nope-db=$NOPE state=$(mongo_state), was $BEFORE"
   tail -5 "$OUT"
 fi
 

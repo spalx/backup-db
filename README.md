@@ -6,3 +6,4 @@
 
 A Mongo restore, `/app/mongo-restore.sh <file> [collection]`, restores every collection of `BKP_DB_NAME` when no
 collection is given, and only that collection when one is. Neither touches another database in the dump.
+A Mongo restore whose collection, or `BKP_DB_NAME`, matches nothing in the backup fails before it writes anything.
