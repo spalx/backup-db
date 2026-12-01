@@ -9,7 +9,9 @@ fi
 source /app/fetch-backup.sh
 
 BACKUP_FILE="$1"
-COLLECTION="${BKP_DB_NAME}.${2:-}"
+# Every collection when none is given. The filter stays on BKP_DB_NAME either way: a dump taken through a URI
+# that names no database holds them all, admin included.
+COLLECTION="${2:-*}"
 
 fetch_backup "$BACKUP_FILE" backup.gz
 
@@ -17,11 +19,8 @@ RESTORE_ARGS=(
   --archive="$RESTORE_FILE"
   --gzip
   --drop
+  --nsInclude="${BKP_DB_NAME}.${COLLECTION}"
 )
-
-if [ -n "$COLLECTION" ]; then
-  RESTORE_ARGS+=(--nsInclude="$COLLECTION")
-fi
 
 if [ "$BKP_DB_TYPE" = "mongo" ]; then
 

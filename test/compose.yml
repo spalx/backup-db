@@ -24,6 +24,13 @@ services:
       interval: 1s
       retries: 60
 
+  mongo:
+    image: mongo:9.0.8
+    healthcheck:
+      test: ["CMD", "mongosh", "--quiet", "--eval", "db.adminCommand('ping').ok"]
+      interval: 1s
+      retries: 60
+
   s3:
     image: adobe/s3mock:5.2.3
     environment:
@@ -35,6 +42,8 @@ services:
       db:
         condition: service_healthy
       mariadb:
+        condition: service_healthy
+      mongo:
         condition: service_healthy
       s3:
         condition: service_started

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Backs up a real Postgres and a real MariaDB to a fake S3 with the image, restores from it, and checks encryption.
+# Backs up a real Postgres, MariaDB and MongoDB to a fake S3 with the image, restores from it, and checks encryption.
 #
 #   test/e2e.sh                                              builds and tests this checkout
 #   BKP_E2E_IMAGE=ghcr.io/spalx/db-backup:1.3 test/e2e.sh    tests a published image
@@ -58,6 +58,18 @@ MARIADB=(BKP_DB_TYPE=mariadb BKP_DB_HOST=mariadb BKP_DB_PORT=3306 BKP_DB_USER=us
 mariadb_app() { "${COMPOSE[@]}" exec -T mariadb mariadb -uuser -ppass -N app -e "$1"; }
 mariadb_rows() { mariadb_app "select count(*) from t" | tr -d '[:space:]'; }
 
+# The URI names no database, so a dump holds every database on the server, as hoam's sidecars' do.
+MONGO=(BKP_DB_TYPE=mongo BKP_MONGO_URI=mongodb://mongo:27017 BKP_DB_NAME=app)
+mongo_eval() { "${COMPOSE[@]}" exec -T mongo mongosh --quiet "mongodb://localhost:27017/$1" --eval "$2"; }
+# mongo_state: "<app.a documents>/<app.a indexes>/<app.b documents>/<other.x documents>"
+mongo_state() {
+  local app other
+  app=$(mongo_eval app 'const indexes = db.getCollectionNames().includes("a") ? db.a.getIndexes().length : 0;
+    print(db.a.countDocuments() + "/" + indexes + "/" + db.b.countDocuments())')
+  other=$(mongo_eval other 'print(db.x.countDocuments())')
+  echo "$app/$other" | tr -d '[:space:]'
+}
+
 objects() {
   sidecar -- 'aws s3 ls "s3://$BKP_S3_BUCKET/$BKP_S3_PREFIX/$BKP_DB_NAME/" --endpoint-url "$BKP_S3_ENDPOINT" 2>/dev/null' |
     awk '{print $4}'
@@ -80,7 +92,7 @@ if [ -z "${BKP_E2E_IMAGE:-}" ]; then
 fi
 
 cleanup
-"${COMPOSE[@]}" up -d --wait db mariadb s3 >/dev/null || {
+"${COMPOSE[@]}" up -d --wait db mariadb mongo s3 >/dev/null || {
   echo "test stack failed to start"
   exit 1
 }
@@ -94,6 +106,12 @@ RECIPIENT=$(awk '/^# public key:/ {print $4}' <<<"$KEY")
 
 psql_app "create table t (id int primary key); insert into t select generate_series(1, 100)" >/dev/null
 mariadb_app "create table t (id int primary key); insert into t select seq from seq_1_to_100" >/dev/null
+mongo_eval app '
+  db.a.insertMany(Array.from({ length: 200 }, (_, i) => ({ k: i })));
+  db.a.createIndex({ k: 1 }, { unique: true });
+  db.b.insertMany(Array.from({ length: 50 }, (_, i) => ({ n: i })));
+' >/dev/null
+mongo_eval other 'db.x.insertOne({ n: 1 })' >/dev/null
 
 # --- An encrypted backup -----------------------------------------------------------------
 
@@ -249,6 +267,62 @@ if [ "$RC" -eq 0 ] && [ "$(mariadb_rows)" = 100 ]; then
   pass "an unencrypted MariaDB backup restores without a key"
 else
   fail "an unencrypted MariaDB backup restores without a key" "rc=$RC rows=$(mariadb_rows)"
+  tail -5 "$OUT"
+fi
+
+# --- MongoDB --------------------------------------------------------------------------------
+
+empty_bucket
+sidecar "${MONGO[@]}" "BKP_ENCRYPTION_RECIPIENT=$RECIPIENT" -- '/app/backup.sh' >"$OUT" 2>&1
+ENCRYPTED=$(objects)
+if [ "$(wc -l <<<"$ENCRYPTED" | tr -d ' ')" = 1 ] && [[ "$ENCRYPTED" == *.gz.age ]]; then
+  pass "an encrypted MongoDB backup uploads one .gz.age object"
+else
+  fail "an encrypted MongoDB backup uploads one .gz.age object" "got: $(tr '\n' ' ' <<<"$ENCRYPTED")"
+  tail -5 "$OUT"
+fi
+check "  ... which is age ciphertext, not an archive" \
+  test "$(object_head "$ENCRYPTED" 21)" = "age-encryption.org/v1"
+
+# After the backup: app's collections are gone, and other gains a document the restore must not undo.
+mongo_eval app 'db.a.drop(); db.b.drop()' >/dev/null
+mongo_eval other 'db.x.insertOne({ n: 2 })' >/dev/null
+printf '%s\n' "$KEY" |
+  sidecar "${MONGO[@]}" -- "/app/mongo-restore.sh $ENCRYPTED && [ ! -e /tmp/bkp ] && echo NO_FILES_LEFT" >"$OUT" 2>&1
+RC=$?
+STATE=$(mongo_state)
+if [ "$RC" -eq 0 ] && [ "$STATE" = 200/2/50/2 ] && grep -q NO_FILES_LEFT "$OUT"; then
+  pass "a MongoDB restore with no collection restores every collection of BKP_DB_NAME and no other database"
+else
+  fail "a MongoDB restore with no collection restores every collection of BKP_DB_NAME and no other database" \
+    "rc=$RC a/indexes/b/other=$STATE, want 200/2/50/2"
+  tail -5 "$OUT"
+fi
+
+# Its own starting point, whatever the restore above did: a differs from the backup, and b holds one document.
+mongo_eval app 'db.a.insertOne({ k: 1000 }); db.b.deleteMany({}); db.b.insertOne({ n: 1000 })' >/dev/null
+printf '%s\n' "$KEY" | sidecar "${MONGO[@]}" -- "/app/mongo-restore.sh $ENCRYPTED a" >"$OUT" 2>&1
+RC=$?
+STATE=$(mongo_state)
+if [ "$RC" -eq 0 ] && [ "$STATE" = 200/2/1/2 ]; then
+  pass "a MongoDB restore of one collection restores it and leaves the others as they are"
+else
+  fail "a MongoDB restore of one collection restores it and leaves the others as they are" \
+    "rc=$RC a/indexes/b/other=$STATE, want 200/2/1/2"
+  tail -5 "$OUT"
+fi
+
+empty_bucket
+sidecar "${MONGO[@]}" -- '/app/backup.sh' >"$OUT" 2>&1
+PLAIN=$(objects)
+mongo_eval app 'db.a.deleteMany({}); db.a.insertOne({ k: 1000 }); db.b.drop()' >/dev/null
+sidecar "${MONGO[@]}" -- "/app/mongo-restore.sh $PLAIN </dev/null" >"$OUT" 2>&1
+RC=$?
+STATE=$(mongo_state)
+if [[ "$PLAIN" == *.gz ]] && [ "$RC" -eq 0 ] && [ "$STATE" = 200/2/1/2 ]; then
+  pass "an unencrypted MongoDB backup restores whole without a key"
+else
+  fail "an unencrypted MongoDB backup restores whole without a key" "object=$PLAIN rc=$RC a/indexes/b/other=$STATE, want 200/2/1/2"
   tail -5 "$OUT"
 fi
 
