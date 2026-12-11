@@ -58,7 +58,7 @@ MARIADB=(BKP_DB_TYPE=mariadb BKP_DB_HOST=mariadb BKP_DB_PORT=3306 BKP_DB_USER=us
 mariadb_app() { "${COMPOSE[@]}" exec -T mariadb mariadb -uuser -ppass -N app -e "$1"; }
 mariadb_rows() { mariadb_app "select count(*) from t" | tr -d '[:space:]'; }
 
-# The URI names no database, so a dump holds every database on the server, as hoam's sidecars' do.
+# The URI names no database, so a dump holds every database on the server.
 MONGO=(BKP_DB_TYPE=mongo BKP_MONGO_URI=mongodb://mongo:27017 BKP_DB_NAME=app)
 mongo_eval() { "${COMPOSE[@]}" exec -T mongo mongosh --quiet "mongodb://localhost:27017/$1" --eval "$2"; }
 # mongo_state: "<app.a documents>/<app.a indexes>/<app.b documents>/<other.x documents>"
