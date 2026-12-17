@@ -1,0 +1,9 @@
+[Unit]
+Description=Daily restore test of the backups that are due
+
+[Timer]
+OnCalendar=*-*-* 02:30:00
+Persistent=true
+
+[Install]
+WantedBy=timers.target

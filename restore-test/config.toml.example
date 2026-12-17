@@ -1,0 +1,52 @@
+# Copy to /etc/restore-test/config.toml.
+
+# A backup is tested again this long after its last success. A failed one is tried again every day.
+every = "27d"
+# Where each success is recorded in the bucket: <results>/<backup's folder>/last.json
+results = "restore-test"
+# One file per private key, readable by root only (chmod 600), each as age-keygen wrote it.
+keys_dir = "/etc/restore-test/keys"
+# The image whose scripts restore the backups.
+image = "ghcr.io/spalx/db-backup:1.8"
+
+[storage]
+bucket = "bucket_name"
+endpoint = "https://some-objectstorage.com"
+region = "eu-central-1"
+
+# One entry per backup. The folder is <prefix>/<database>, as the backup sidecar uploads it.
+[[backups]]
+folder = "alpha/orders"
+type = "postgres"            # postgres, mariadb or mongo
+image = "postgres:18"        # the version production runs
+key = "alpha"                # the private key's file in keys_dir
+# The time of the newest data, in Unix seconds, and how much older than the backup it may be.
+recent = "select extract(epoch from max(created_at)) from orders"
+recent_within = "2d"
+
+[[backups]]
+folder = "alpha/shop"
+type = "mariadb"
+image = "mariadb:13.0"
+key = "alpha"
+recent = "select unix_timestamp(max(created_at)) from sales"
+recent_within = "2d"
+# Added to the database's command, such as settings its data needs.
+server_args = ["--character-set-server=utf8mb4"]
+
+[[backups]]
+folder = "alpha/app"
+type = "mongo"
+image = "mongo:9"
+key = "alpha"
+# A JavaScript expression.
+recent = "db.visits.find().sort({ createdAt: -1 }).limit(1).next().createdAt.getTime() / 1000"
+recent_within = "2d"
+
+[[backups]]
+folder = "alpha/settings"
+type = "postgres"
+image = "postgres:18"
+key = "alpha"
+# Instead of recent: why this one has no data to judge by. Its tables are still checked.
+no_recent = "changes a few times a year"

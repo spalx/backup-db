@@ -1,0 +1,14 @@
+[Unit]
+Description=Restore each backup that is due into a temporary database and check it
+Wants=network-online.target
+After=network-online.target docker.service
+Requires=docker.service
+
+[Service]
+Type=oneshot
+WorkingDirectory=/opt/backup-db/restore-test
+# AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY of a key that reads the backups and writes only the results' folder
+EnvironmentFile=/etc/restore-test/storage.env
+ExecStart=/usr/bin/python3 -m restore_test
+Environment=PYTHONDONTWRITEBYTECODE=1
+Nice=10
