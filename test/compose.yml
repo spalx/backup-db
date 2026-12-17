@@ -12,6 +12,18 @@ services:
       interval: 1s
       retries: 30
 
+  # Older than the image's own client tools
+  db16:
+    image: postgres:16-alpine
+    environment:
+      - POSTGRES_USER=user
+      - POSTGRES_PASSWORD=pass
+      - POSTGRES_DB=app
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "user", "-d", "app"]
+      interval: 1s
+      retries: 30
+
   mariadb:
     image: mariadb:13.0.2
     environment:

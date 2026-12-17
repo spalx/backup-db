@@ -92,7 +92,7 @@ if [ -z "${BKP_E2E_IMAGE:-}" ]; then
 fi
 
 cleanup
-"${COMPOSE[@]}" up -d --wait db mariadb mongo s3 >/dev/null || {
+"${COMPOSE[@]}" up -d --wait db db16 mariadb mongo s3 >/dev/null || {
   echo "test stack failed to start"
   exit 1
 }
@@ -146,6 +146,39 @@ if [ "$RC" -eq 0 ] && [ "$(rows)" = 100 ] && grep -q NO_FILES_LEFT "$OUT"; then
   pass "a restore with the key on stdin restores the backup and leaves no files"
 else
   fail "a restore with the key on stdin restores the backup and leaves no files" "rc=$RC rows=$(rows)"
+  tail -5 "$OUT"
+fi
+
+# --- What a Postgres restore reports --------------------------------------------------------
+
+"${COMPOSE[@]}" exec -T db psql -q -U user -d postgres -c 'drop database app' -c 'create database app' >/dev/null
+printf '%s\n' "$KEY" | sidecar -- "/app/postgres-restore.sh $ENCRYPTED" >"$OUT" 2>&1
+RC=$?
+if [ "$RC" -eq 0 ] && [ "$(rows)" = 100 ]; then
+  pass "a restore into an empty database succeeds"
+else
+  fail "a restore into an empty database succeeds" "rc=$RC rows=$(rows)"
+  tail -5 "$OUT"
+fi
+
+rows16() { "${COMPOSE[@]}" exec -T db16 psql -U user -d app -tAc "select count(*) from t" | tr -d '[:space:]'; }
+printf '%s\n' "$KEY" | sidecar BKP_DB_HOST=db16 -- "/app/postgres-restore.sh $ENCRYPTED" >"$OUT" 2>&1
+RC=$?
+if [ "$RC" -eq 0 ] && [ "$(rows16)" = 100 ]; then
+  pass "a restore into an older Postgres succeeds"
+else
+  fail "a restore into an older Postgres succeeds" "rc=$RC rows=$(rows16)"
+  tail -5 "$OUT"
+fi
+
+# t can't be dropped while something the backup doesn't hold depends on it.
+"${COMPOSE[@]}" exec -T db16 psql -q -U user -d app -c 'create view v as select * from t' >/dev/null
+printf '%s\n' "$KEY" | sidecar BKP_DB_HOST=db16 -- "/app/postgres-restore.sh $ENCRYPTED" >"$OUT" 2>&1
+RC=$?
+if [ "$RC" -ne 0 ] && grep -q "depend" "$OUT"; then
+  pass "a restore with a statement that fails reports a failure and shows it"
+else
+  fail "a restore with a statement that fails reports a failure and shows it" "rc=$RC"
   tail -5 "$OUT"
 fi
 
