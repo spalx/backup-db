@@ -8,6 +8,10 @@ A Mongo restore, `/app/mongo-restore.sh <file> [collection]`, restores every col
 collection is given, and only that collection when one is. Neither touches another database in the dump.
 A Mongo restore whose collection, or `BKP_DB_NAME`, matches nothing in the backup fails before it writes anything.
 
+A dump or upload that fails is retried 5 times, waiting `BKP_RETRY_FIRST_WAIT` seconds (30 by default) before the
+first retry and twice as long before each next one, about 15 minutes in all. A run that still fails exits non-zero, and
+the backup monitor reports the missing backup.
+
 A Postgres restore succeeds into an empty database and into a Postgres older than the image's client tools, whose one
 unknown setting (`transaction_timeout`) it reports and ignores. Any other error fails it.
 
